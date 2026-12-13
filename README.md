@@ -1,37 +1,47 @@
 ## Flickr backup
-A simple script for backuping photos from [Flickr](https://flickr.com/) account.
+A script that backs up a whole [Flickr](https://flickr.com/) account to a local folder:
+every photo and video in original quality plus all metadata. Designed for a NAS
+photo library (e.g. Synology Photos), works with any folder.
 
-### Available backup destinations
-* `yandex-s3` - Yandex Cloud S3
-* `file` - Local file system
+The previous version (album folders, upload to S3) is at commit `85c4278`.
 
-### Features
-* Does not upload already uploaded photos. So, the script checks uploaded photos and starts uploading only new ones.
-* Show dubbed photos in a photoset.
+### What you get
+```
+backup/
+├── 2014/
+│   ├── IMG_1234_8754321.jpg
+│   └── Sunset_8754399.mov
+├── 2015/ …
+└── _flickr/
+    ├── photos.jsonl    # one photo per line: title, description, tags, geo, dates, albums, file
+    ├── albums.json     # albums with ordered photo ids
+    └── last-run.json   # summary of the last run
+```
+* The whole photostream, not only albums: photos outside albums are included, a photo in
+  several albums is stored once.
+* Folders by the year taken, file names `<title>_<id>.<ext>`. The id makes a file
+  findable after it is renamed on Flickr, so nothing is downloaded twice.
+* File modification time = date taken, so photo apps without EXIF dates (videos,
+  screenshots) still place files right on the timeline. Flickr gives the date without a
+  time zone: run the script with `TZ` set to your zone.
+* Originals are saved byte for byte, metadata goes to `_flickr/` only.
+* Nothing is ever deleted: things removed from Flickr stay on disk and are marked
+  `goneFromFlickr` in the metadata.
+
+### Reliability
+* Downloads are streamed to a `.part` file and renamed only after the size check, so an
+  interrupted run never leaves a file that looks complete. Error pages and Flickr's
+  "photo unavailable" placeholder are rejected.
+* API calls and downloads are retried with backoff.
+* The photostream is listed with all fields in pages of 500, so a photo costs no extra API
+  calls (a video costs one), far below Flickr's 3600 calls per hour.
+* A lock file prevents two runs on the same folder.
+* Exit code 1 if any photo failed or is still missing on disk. Files Flickr itself does
+  not have (videos whose processing failed) are listed as `unavailable` and don't fail
+  the run. The profile photo counter sometimes includes photos no API method returns;
+  that is only a warning.
 
 ### Prerequisites
-Create `secrets.json`:
-```
-{
-    "flickr": {
-        "consumerKey": "",
-        "consumerSecret": "",
-        "oauthToken": "",
-        "oauthTokenSecret": ""
-    },
-    "s3": {
-        "region": "ru-central1",
-        "endpoint": "https://storage.yandexcloud.net",
-        "bucket": "",
-        "credentials": {
-            "accessKeyId": "",
-            "secretAccessKey": ""
-        }
-    }
-}
-```
-
-#### 1. Obtain Flickr Credentials
 [Apply for API key](https://www.flickr.com/services/apps/create/apply/) and
 ```
 $ git clone https://github.com/flickr/flickr-sdk.git
@@ -55,43 +65,23 @@ Save credentials to `secrets.json`:
 }
 ```
 
-#### 2. Obtain Yandex Cloud S3 Credentials
-1. [Create S3 bucket](https://yandex.cloud/ru/docs/storage/quickstart?from=int-console-help-center-or-nav#the-first-bucket).
-2. [Do some preparation](https://yandex.cloud/ru/docs/storage/s3/?from=int-console-help-center-or-nav#before-you-start).
-3. Append the following section to your `secrets.json`:
-```
-{
-    "s3": {
-        "region": "ru-central1",
-        "endpoint": "https://storage.yandexcloud.net",
-        "bucket": "",
-        "credentials": {
-            "accessKeyId": "",
-            "secretAccessKey": ""
-        }
-    }
-}
-```
-
 ### Quick start
 ```
-$ git clone git@github.com:tarmolov/flickr-backup.git
+$ git clone https://github.com/tarmolov/flickr-backup.git
 $ cd flickr-backup
 $ npm install
-$ npm start # upload photos to s3
-$ BACKUP_STRATEGY=file npm start # download photos locally
-$ DEBUG=1 npm start # show debug information
-$ USE_CACHE=1 npm start # use cache for flickr responses
+$ TZ=Europe/Moscow BACKUP_DIR=/path/to/backup npm start
 ```
 
-### Howto
-#### Backup a single photoset from Flickr
-```
-$ FILTER_PHOTOSETS="<photoset title>" BACKUP_STRATEGY=file npm start
-```
+| Variable | Default | Meaning |
+|---|---|---|
+| `BACKUP_DIR` | required | Where to store photos |
+| `SECRETS_PATH` | `./secrets.json` | Flickr credentials |
+| `TZ` | system | Time zone of Flickr's "date taken" |
+| `DRY_RUN` | — | Only list Flickr and compare with the disk |
+| `LIMIT` | — | Download at most N new files (for a test run) |
+| `CONCURRENCY` | `4` | Parallel downloads |
 
-#### Download a single photoset from s3
 ```
-$ mkdir flickr-photoset
-$ REGION=ru-central1 AWS_ACCESS_KEY_ID=<accessKeyId> AWS_SECRET_ACCESS_KEY=<secretAccessKey>  aws s3 sync --endpoint-url https://storage.yandexcloud.net "s3://<bucket>/<photoset title>" flickr-photoset
+$ npm test
 ```

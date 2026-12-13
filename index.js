@@ -1,280 +1,126 @@
-import * as https from 'https';
 import * as path from 'path';
 import * as fs from 'fs';
-import * as crypto from 'crypto';
 import {fileURLToPath} from 'url';
-import logUpdate from 'log-update';
-import chalk from 'chalk';
-import {createFlickr} from 'flickr-sdk'
-import * as s3 from '@aws-sdk/client-s3';
+import {UnavailableError, createClient, getOriginalUrl, listAlbums, listPhotos} from './lib/flickr.js';
+import {download} from './lib/download.js';
+import {chooseExt, fileName, takenDate, yearOf} from './lib/naming.js';
+import {META_DIR_NAME, acquireLock, mergeRecords, readJsonl, scanBackup, writeJson, writeJsonl} from './lib/store.js';
+import {log, mapPool, retry} from './lib/util.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const DEBUG = process.env.DEBUG;
-const BACKUP_STRATEGY = process.env.BACKUP_STRATEGY || 's3';
-const BACKUP_DIRECTORY = './backup';
-const FILTER_PHOTOSETS = process.env.FILTER_PHOTOSETS;
-const USE_CACHE = process.env.USE_CACHE;
+const SECRETS_PATH = process.env.SECRETS_PATH || path.resolve(__dirname, 'secrets.json');
+// No default: a forgotten variable must not pour the whole library into the working directory.
+const BACKUP_DIR = process.env.BACKUP_DIR && path.resolve(process.env.BACKUP_DIR);
+const META_DIR = BACKUP_DIR && path.join(BACKUP_DIR, META_DIR_NAME);
+const DRY_RUN = Boolean(process.env.DRY_RUN);
+const LIMIT = Number(process.env.LIMIT) || Infinity;
+const CONCURRENCY = Number(process.env.CONCURRENCY) || 4;
 
-const configPath = process.env.SECRETS_PATH || path.resolve(__dirname, 'secrets.json');
-const config = JSON.parse(fs.readFileSync(configPath).toString());
-
-class FlickrProvider {
-    cacheFolder = path.join(__dirname, '.flickr-cache');
-
-    constructor(config) {
-        const {flickr} = createFlickr(config);
-        this._client = flickr;
-    }
-
-    async testLogin() {
-        return await this._client('flickr.test.login', {});
-    }
-
-    // https://www.flickr.com/services/api/flickr.photosets.getList.html
-    async getAllPhotosets(userId) {
-        const photosets = [];
-        for (let page = 1;; page++) {
-            const response = await this._request('flickr.photosets.getList', {page, user_id: userId});
-            photosets.push(...response.photosets.photoset);
-
-            if (page === response.photosets.pages) {
-                break;
-            }
-        }
-        return photosets;
-    }
-
-    // https://www.flickr.com/services/api/flickr.photosets.getPhotos.html
-    async getAllPhotosetPhotos(photosetId, userId) {
-        const photos = [];
-        for (let page = 1;; page++) {
-            const response = await this._request('flickr.photosets.getPhotos', {page, photoset_id: photosetId, user_id: userId});
-            photos.push(...response.photoset.photo);
-
-            if (page === response.photoset.pages) {
-                break;
-            }
-        }
-        return photos;
-    }
-
-    // https://www.flickr.com/services/api/flickr.photos.getInfo.html
-    async getPhotoInfo(photoId) {
-        const response = await this._request('flickr.photos.getInfo', {photo_id: photoId});
-        return response.photo;
-    }
-
-    // https://www.flickr.com/services/api/flickr.photos.getSizes.html
-    async getPhotoSizes(photoId) {
-        const response = await this._request('flickr.photos.getSizes', {photo_id: photoId});
-        return response.sizes.size;
-    }
-
-    // https://www.flickr.com/services/api/flickr.photos.getSizes.html
-    async getPhotoOriginalSourceUrl(photoId) {
-        const sizes = await this.getPhotoSizes(photoId);
-        return (sizes.find((size) => size.label === 'Video Original') ||
-            sizes.find((size) => size.lab === 'video' || size.label === 'Original')).source;
-    }
-
-    async _request(method, params) {
-        if (!USE_CACHE) {
-            return await this._client(method, params);
-        }
-
-        const cacheKey = crypto.createHash('md5').update(`${method}-${JSON.stringify(params)}`).digest('hex');
-        const cacheFilePath = path.join(this.cacheFolder, `${cacheKey}.json`);
-
-        try {
-            await fs.promises.access(cacheFilePath);
-            DEBUG && console.log(chalk.grey(`USE CACHE FROM ${cacheFilePath}: ${method} with params ${JSON.stringify(params)}`));
-            const responseFromCache = await fs.promises.readFile(cacheFilePath);
-            return JSON.parse(responseFromCache);
-        } catch {
-            DEBUG && console.log(chalk.grey(`GET ${method} with params ${JSON.stringify(params)}`));
-            const response = await this._client(method, params);
-            DEBUG && console.log(chalk.grey(`CACHE ${method} with params ${JSON.stringify(params)}`));
-            await fs.promises.mkdir(this.cacheFolder, {recursive: true});
-            await fs.promises.writeFile(cacheFilePath, JSON.stringify(response));
-            return response;
-        }
-    }
+async function backupPhoto(call, photo) {
+    const url = await getOriginalUrl(call, photo);
+    const file = await retry(() => download(url, {
+        dir: path.join(BACKUP_DIR, yearOf(photo)),
+        name: (res) => fileName(photo, chooseExt(photo, res)),
+        mtime: takenDate(photo)
+    }), {attempts: 3, label: `download ${photo.id}`});
+    return path.relative(BACKUP_DIR, file);
 }
 
-class S3Provider {
-    constructor(config) {
-        this._config = config;
-        this._client = new s3.S3Client(config);
+async function saveMetadata(photos, albums, onDisk, now) {
+    const albumsOf = new Map();
+    for (const album of albums) {
+        for (const id of album.photos) {
+            albumsOf.set(id, [...(albumsOf.get(id) || []), album.id]);
+        }
+    }
+    const photosFile = path.join(META_DIR, 'photos.jsonl');
+    const current = photos.map((photo) => ({...photo, albums: albumsOf.get(photo.id) || [], file: onDisk.get(photo.id) || null}));
+    await writeJsonl(photosFile, mergeRecords(await readJsonl(photosFile), current, now));
+
+    const albumsFile = path.join(META_DIR, 'albums.json');
+    let previousAlbums = [];
+    try {
+        previousAlbums = JSON.parse(await fs.promises.readFile(albumsFile, 'utf8'));
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            throw err;
+        }
+    }
+    const previous = new Map(previousAlbums.map((album) => [album.id, album]));
+    await writeJson(albumsFile, mergeRecords(previous, albums, now));
+}
+
+async function run(call) {
+    const startedAt = new Date().toISOString();
+    const {user} = await call('flickr.test.login');
+    const {person} = await call('flickr.people.getInfo', {user_id: user.id});
+    const flickrCount = Number(person.photos.count._content);
+    const photos = await listPhotos(call);
+    const albums = await listAlbums(call, user.id, CONCURRENCY);
+    const onDisk = await scanBackup(BACKUP_DIR);
+    const todo = photos.filter((photo) => !onDisk.has(photo.id));
+    log(`${user.username._content}: ${flickrCount} on Flickr, ${photos.length} listed, ${albums.length} albums;`,
+        `${onDisk.size} on disk, ${todo.length} to download`);
+    // The profile counter may include photos no API method returns (seen: 8182 vs 8179),
+    // so a mismatch is only reported. Lost pages are caught by listPhotos itself.
+    if (photos.length !== flickrCount) {
+        log(`WARNING: the profile counter says ${flickrCount}, the photostream has ${photos.length}`);
+    }
+    if (DRY_RUN) {
+        return 0;
     }
 
-    async isObjectExist(key) {
-        const command = new s3.HeadObjectCommand({
-            Bucket: this._config.bucket,
-            Key: key
-        });
-
+    const batch = todo.slice(0, LIMIT);
+    const failed = [];
+    const unavailable = [];
+    let done = 0;
+    await mapPool(batch, CONCURRENCY, async (photo) => {
         try {
-            await this._client.send(command);
-            return true;
+            onDisk.set(photo.id, await backupPhoto(call, photo));
+            log(`[${++done}/${batch.length}] ${onDisk.get(photo.id)}`);
         } catch (err) {
-            if (err.name === 'NotFound') {
-                return false;
-            } else {
-                throw err;
-            }
+            const broken = err instanceof UnavailableError;
+            (broken ? unavailable : failed).push(photo.id);
+            log(`${broken ? 'UNAVAILABLE ON FLICKR' : 'FAILED'} ${photo.id} "${photo.title}": ${err.message}`);
         }
+    });
+
+    const finishedAt = new Date().toISOString();
+    await saveMetadata(photos, albums, onDisk, finishedAt);
+    const missing = photos.filter((photo) => !onDisk.has(photo.id) && !unavailable.includes(photo.id)).length;
+    const summary = {
+        startedAt, finishedAt, user: user.username._content, flickrCount, listed: photos.length,
+        albums: albums.length, downloaded: done, failed, unavailable, missing
+    };
+    await writeJson(path.join(META_DIR, 'last-run.json'), summary);
+    log(JSON.stringify(summary));
+    // Failed downloads or photos still missing on disk (also after a LIMIT run) fail the run;
+    // files that do not exist on Flickr are only reported.
+    return !failed.length && !missing ? 0 : 1;
+}
+
+async function main() {
+    if (!BACKUP_DIR) {
+        throw new Error('set BACKUP_DIR to the backup folder');
     }
-
-    async listObjects(prefix) {
-        let allObjects = [];
-        let continuationToken = null;
-
-        do {
-            const command = new s3.ListObjectsV2Command({
-                Bucket: this._config.bucket,
-                Prefix: prefix + '/',
-                ContinuationToken: continuationToken
-            });
-            const data = await this._client.send(command);
-
-            allObjects = allObjects.concat(data.Contents || []);
-            continuationToken = data.NextContinuationToken;
-        } while (continuationToken);
-
-        return allObjects;
+    const config = JSON.parse(await fs.promises.readFile(SECRETS_PATH, 'utf8'));
+    const call = createClient(config.flickr);
+    if (DRY_RUN) {
+        return run(call);
     }
-
-    async upload(key, body) {
-        const command = new s3.PutObjectCommand({
-            Bucket: this._config.bucket,
-            Key: key,
-            Body: body
-        });
-        return this._client.send(command);
+    await fs.promises.mkdir(META_DIR, {recursive: true});
+    const releaseLock = await acquireLock(path.join(META_DIR, '.lock'));
+    try {
+        return await run(call);
+    } finally {
+        await releaseLock();
     }
 }
 
-class FileProvider {
-    constructor(backupDirectory) {
-        this._backupDirectory = backupDirectory;
-    }
-
-    async isObjectExist(key) {
-        try {
-            const filePath = path.resolve(this._backupDirectory, key);
-            await fs.promises.access(filePath);
-            return true;
-        } catch (err) {
-            return false;
-        }
-    }
-
-    async listObjects(prefix) {
-        const dirPath = path.resolve(this._backupDirectory, prefix);
-        try {
-            await fs.promises.access(dirPath);
-            return await fs.promises.readdir(dirPath);
-        } catch (err) {
-            return [];
-        }
-    }
-
-    async upload(key, body) {
-        const filePath = path.resolve(this._backupDirectory, key);
-        await fs.promises.mkdir(path.parse(filePath).dir, {recursive: true});
-        await fs.promises.writeFile(filePath, body);
-    }
-}
-
-const flickrProvider = new FlickrProvider(config.flickr);
-const backupStrategies = {
-    's3': new S3Provider(config.s3),
-    'file': new FileProvider(BACKUP_DIRECTORY)
-};
-const backupProvider = backupStrategies[BACKUP_STRATEGY];
-
-async function uploadPhoto(sourceUrl, objectKey) {
-    logUpdate(chalk.grey.bgYellow(' LOAD '), chalk.white(`${sourceUrl} → ${objectKey}`));
-    const isExist = await backupProvider.isObjectExist(objectKey);
-    if (isExist) {
-        logUpdate(chalk.grey.bgGreenBright(' SKIP '), chalk.white(`${sourceUrl} → ${objectKey}`));
-        logUpdate.done();
-    } else {
-        let fimg = await fetch(sourceUrl);
-        const body = Buffer.from(await fimg.arrayBuffer());
-        await backupProvider.upload(objectKey, body);
-        logUpdate(chalk.grey.bgGreen(' DONE '), chalk.white(`${sourceUrl} → ${objectKey}`));
-    }
-    logUpdate.done();
-}
-
-function showNameDuplicates(loginInfo, photos) {
-    const photosNames = photos.map((photo) => photo.title).sort();
-    const duplicates = photosNames.filter((item, index) => photosNames.indexOf(item) !== index).filter(Boolean);
-    if (duplicates.length) {
-        console.log(chalk.red('Duplicates are found:'));
-        duplicates.forEach((duplicateTitle) => {
-            console.log(chalk.red(duplicateTitle));
-            for (const photo of photos) {
-                if (photo.title === duplicateTitle) {
-                    console.log(chalk.red(`\thttps://flickr.com/photos/${loginInfo.user.path_alias}/${photo.id}`));
-                }
-            }
-        });
-    }
-}
-
-(async () => {
-    const loginInfo = await flickrProvider.testLogin();
-    const userId = process.env.USER_ID || loginInfo.user.id;
-
-    console.log([
-        chalk.cyan(`Backup strategy:\t${BACKUP_STRATEGY}`),
-        BACKUP_STRATEGY === 's3' && chalk.cyan(`S3 bucket:\t\t${config.s3.bucket}`),
-        BACKUP_STRATEGY === 'file' && chalk.cyan(`Backup directory:\t${BACKUP_DIRECTORY}`),
-        chalk.cyan(`Filter photosets:\t${FILTER_PHOTOSETS || 'none'}`),
-        chalk.cyan(`Debug mode:\t\t${Boolean(DEBUG)}`),
-        '\n'
-    ].filter(Boolean).join('\n'));
-
-    const photosets = await flickrProvider.getAllPhotosets(userId);
-
-    for (const photoset of photosets) {
-        const photosetTitle = photoset.title._content;
-        if (FILTER_PHOTOSETS && !FILTER_PHOTOSETS.includes(photosetTitle)) {
-            continue;
-        }
-
-        logUpdate(chalk.grey.bgYellow(' LOAD '), chalk.magenta(photosetTitle));
-
-        const photos = await flickrProvider.getAllPhotosetPhotos(photoset.id, userId);
-        const remotePhotos = await backupProvider.listObjects(photosetTitle);
-
-        // it's better to compare all objects keys to make sure that photos lists are equal
-        // but for my case even such simple conditional works fine
-        if (remotePhotos.length === photos.length) {
-            logUpdate(chalk.grey.bgGreenBright(' SKIP '), chalk.magenta(photosetTitle));
-            logUpdate.done();
-            continue;
-        }
-        logUpdate.done();
-
-        console.log(`Flickr photoset photos: ${photos.length}`);
-        console.log(`Backup photoset photos: ${remotePhotos.length}`);
-        showNameDuplicates(loginInfo, photos);
-
-        for (const photo of photos) {
-            const sourceUrl = await flickrProvider.getPhotoOriginalSourceUrl(photo.id);
-            const photoInfo = await flickrProvider.getPhotoInfo(photo.id);
-
-            // flick returns wrong extension for some videos
-            const fileExtension = photoInfo.media === 'video' && photoInfo.originalformat === 'jpg' ? 'mov':
-                photoInfo.originalformat;
-            const fileName = photoInfo.title._content || photoInfo.id;
-            const objectKey = `${photosetTitle}/${fileName}.${fileExtension}`;
-            await uploadPhoto(sourceUrl, objectKey);
-        }
-    }
-})();
+main().then((code) => {
+    process.exitCode = code;
+}, (err) => {
+    log(`ERROR: ${err.stack || err.message}`);
+    process.exitCode = 1;
+});
