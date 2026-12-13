@@ -33,8 +33,12 @@ backup/
   interrupted run never leaves a file that looks complete. Error pages and Flickr's
   "photo unavailable" placeholder are rejected.
 * API calls and downloads are retried with backoff.
+* Downloads are paced (`DOWNLOADS_PER_MINUTE`): Flickr's CDN answers 429 to a fast
+  downloader and limits the whole IP. On a 429 all downloads pause together, from 1 up to
+  30 minutes; after 3 hours of continuous limiting the run stops and the next one continues.
 * The photostream is listed with all fields in pages of 500, so a photo costs no extra API
-  calls (a video costs one), far below Flickr's 3600 calls per hour.
+  calls (a video costs one), far below Flickr's 3600 calls per hour. Signed download links
+  expire in about an hour, so a long run re-lists the photostream every 45 minutes.
 * A lock file prevents two runs on the same folder.
 * Exit code 1 if any photo failed or is still missing on disk. Files Flickr itself does
   not have (videos whose processing failed) are listed as `unavailable` and don't fail
@@ -81,6 +85,7 @@ $ TZ=Europe/Moscow BACKUP_DIR=/path/to/backup npm start
 | `DRY_RUN` | — | Only list Flickr and compare with the disk |
 | `LIMIT` | — | Download at most N new files (for a test run) |
 | `CONCURRENCY` | `4` | Parallel downloads |
+| `DOWNLOADS_PER_MINUTE` | `60` | Download pace |
 
 ```
 $ npm test

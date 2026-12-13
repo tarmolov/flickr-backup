@@ -1,11 +1,12 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import {fileURLToPath} from 'url';
-import {UnavailableError, createClient, getOriginalUrl, listAlbums, listPhotos} from './lib/flickr.js';
+import {UnavailableError, createClient, createLinkSource, listAlbums, listPhotos} from './lib/flickr.js';
 import {download} from './lib/download.js';
 import {chooseExt, fileName, takenDate, yearOf} from './lib/naming.js';
 import {META_DIR_NAME, acquireLock, mergeRecords, readJsonl, scanBackup, writeJson, writeJsonl} from './lib/store.js';
-import {log, mapPool, retry} from './lib/util.js';
+import {Throttle} from './lib/throttle.js';
+import {log, mapPool, sleep} from './lib/util.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -16,15 +17,35 @@ const META_DIR = BACKUP_DIR && path.join(BACKUP_DIR, META_DIR_NAME);
 const DRY_RUN = Boolean(process.env.DRY_RUN);
 const LIMIT = Number(process.env.LIMIT) || Infinity;
 const CONCURRENCY = Number(process.env.CONCURRENCY) || 4;
+// Flickr's CDN answered 429 after ~1000 files in 3 minutes, so downloads are paced.
+const DOWNLOADS_PER_MINUTE = Number(process.env.DOWNLOADS_PER_MINUTE) || 60;
 
-async function backupPhoto(call, photo) {
-    const url = await getOriginalUrl(call, photo);
-    const file = await retry(() => download(url, {
-        dir: path.join(BACKUP_DIR, yearOf(photo)),
-        name: (res) => fileName(photo, chooseExt(photo, res)),
-        mtime: takenDate(photo)
-    }), {attempts: 3, label: `download ${photo.id}`});
-    return path.relative(BACKUP_DIR, file);
+async function backupPhoto(photo, {originalUrl, throttle}) {
+    for (let failures = 0; ;) {
+        await throttle.acquire();
+        try {
+            const file = await download(await originalUrl(photo), {
+                dir: path.join(BACKUP_DIR, yearOf(photo)),
+                name: (res) => fileName(photo, chooseExt(photo, res)),
+                mtime: takenDate(photo)
+            });
+            throttle.succeeded();
+            return path.relative(BACKUP_DIR, file);
+        } catch (err) {
+            if (err.status === 429) {
+                throttle.rateLimited();
+                if (throttle.gaveUp) {
+                    throw err;
+                }
+                continue; // waiting out the limit is not a failed attempt
+            }
+            if (err instanceof UnavailableError || ++failures >= 3) {
+                throw err;
+            }
+            log(`retry ${failures}/2 in ${failures * 2}s: download ${photo.id} — ${err.message}`);
+            await sleep(failures * 2000);
+        }
+    }
 }
 
 async function saveMetadata(photos, albums, onDisk, now) {
@@ -74,10 +95,17 @@ async function run(call) {
     const batch = todo.slice(0, LIMIT);
     const failed = [];
     const unavailable = [];
+    const context = {
+        originalUrl: createLinkSource(call, photos),
+        throttle: new Throttle({perMinute: DOWNLOADS_PER_MINUTE})
+    };
     let done = 0;
     await mapPool(batch, CONCURRENCY, async (photo) => {
+        if (context.throttle.gaveUp) {
+            return; // stays missing, the next run continues
+        }
         try {
-            onDisk.set(photo.id, await backupPhoto(call, photo));
+            onDisk.set(photo.id, await backupPhoto(photo, context));
             log(`[${++done}/${batch.length}] ${onDisk.get(photo.id)}`);
         } catch (err) {
             const broken = err instanceof UnavailableError;
