@@ -8,19 +8,26 @@ The previous version (album folders, upload to S3) is at commit `85c4278`.
 ### What you get
 ```
 backup/
-├── 2014/
-│   ├── IMG_1234_8754321.jpg
-│   └── Sunset_8754399.mov
-├── 2015/ …
+├── Life/                         # a collection
+│   └── 2014/                     # a nested collection
+│       └── 2014.07.12 (Baikal)/  # an album
+│           ├── IMG_1234_8754321.jpg
+│           └── Sunset_8754399.mov
+├── Some album outside collections/ …
+├── No album/2015/ …              # photos outside albums, by year taken
 └── _flickr/
-    ├── photos.jsonl    # one photo per line: title, description, tags, geo, dates, albums, file
-    ├── albums.json     # albums with ordered photo ids
-    └── last-run.json   # summary of the last run
+    ├── photos.jsonl      # one photo per line: title, description, tags, geo, dates, albums, file
+    ├── albums.json       # albums with ordered photo ids and their folders
+    ├── collections.json  # the collection tree
+    └── last-run.json     # summary of the last run
 ```
-* The whole photostream, not only albums: photos outside albums are included, a photo in
-  several albums is stored once.
-* Folders by the year taken, file names `<title>_<id>.<ext>`. The id makes a file
-  findable after it is renamed on Flickr, so nothing is downloaded twice.
+* The whole photostream, not only albums: photos outside albums are included.
+* Folders mirror collections and albums. A photo in several albums is stored once, in
+  the earliest created one; `albums.json` keeps every membership. When an album is renamed
+  or moved on Flickr, its files move along on the next run.
+* File names `<title>_<id>.<ext>`. The id makes a file findable after it is renamed or
+  moved on Flickr, so nothing is downloaded twice.
+* Tags are kept as the author typed them (`New Year`), not only normalized (`newyear`).
 * File modification time = date taken, so photo apps without EXIF dates (videos,
   screenshots) still place files right on the timeline. Flickr gives the date without a
   time zone: run the script with `TZ` set to your zone.
@@ -80,6 +87,7 @@ $ TZ=Europe/Moscow BACKUP_DIR=/path/to/backup npm start
 | Variable | Default | Meaning |
 |---|---|---|
 | `BACKUP_DIR` | required | Where to store photos |
+| `NO_ALBUM_DIR` | `No album` | Folder for photos outside albums |
 | `SECRETS_PATH` | `./secrets.json` | Flickr credentials |
 | `TZ` | system | Time zone of Flickr's "date taken" |
 | `DRY_RUN` | — | Only list Flickr and compare with the disk |

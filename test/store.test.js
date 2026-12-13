@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import {acquireLock, mergeRecords, readJsonl, scanBackup, writeJsonl} from '../lib/store.js';
+import {acquireLock, mergeRecords, moveFile, readJsonl, scanBackup, writeJsonl} from '../lib/store.js';
 import {retry} from '../lib/util.js';
 
 async function tmpDir() {
@@ -23,6 +23,20 @@ test('scanBackup finds photos by id and skips service files', async () => {
     }
     assert.deepEqual(await scanBackup(root), new Map([['1', path.join('2014', 'Закат_1.jpg')], ['2', path.join('2015', '2.mov')]]));
     assert.deepEqual(await scanBackup(path.join(root, 'nope')), new Map());
+});
+
+test('moveFile moves, drops emptied folders and never overwrites', async () => {
+    const root = await tmpDir();
+    await touch(root, 'Old/Sub/a_1.jpg');
+    await touch(root, 'Old/Sub/@eaDir/a_1.jpg/SYNOPHOTO_THUMB_M.jpg');
+    await touch(root, 'Old/b_2.jpg');
+    assert.equal(await moveFile(root, path.join('Old', 'Sub', 'a_1.jpg'), path.join('New', 'a_1.jpg')), true);
+    assert.equal(fs.existsSync(path.join(root, 'New', 'a_1.jpg')), true);
+    assert.equal(fs.existsSync(path.join(root, 'Old', 'Sub')), false);
+    assert.equal(fs.existsSync(path.join(root, 'Old', 'b_2.jpg')), true);
+    await touch(root, 'Other/b_2.jpg');
+    assert.equal(await moveFile(root, path.join('Old', 'b_2.jpg'), path.join('Other', 'b_2.jpg')), false);
+    assert.equal(fs.existsSync(path.join(root, 'Old', 'b_2.jpg')), true);
 });
 
 test('mergeRecords keeps and marks records gone from Flickr', () => {
