@@ -12,10 +12,10 @@ test('folders mirror collections and albums', () => {
             {id: 'c1', title: 'Life', albums: [], collections: [{id: 'c2', title: '2019', albums: ['a1'], collections: []}]},
             {id: 'c3', title: 'Work', albums: ['a2', 'a1'], collections: []}
         ],
-        albums: [album('a1', '2019.05.01 (May)', 10, ['p1']), album('a2', 'Yandex', 20, ['p2']), album('a3', 'Loose', 30, ['p3'])]
+        albums: [album('a1', '2019.05.01 (May)', 10, ['p1']), album('a2', 'Acme', 20, ['p2']), album('a3', 'Loose', 30, ['p3'])]
     });
     assert.equal(albumDirs.get('a1'), path.join('Life', '2019', '2019.05.01 (May)')); // first collection wins
-    assert.equal(folderOf({id: 'p2'}), path.join('Work', 'Yandex'));
+    assert.equal(folderOf({id: 'p2'}), path.join('Work', 'Acme'));
     assert.equal(folderOf({id: 'p3'}), 'Loose');
     assert.equal(folderOf({id: 'p4', datetaken: '2011-01-02 03:04:05'}), path.join('No album', '2011'));
 });
