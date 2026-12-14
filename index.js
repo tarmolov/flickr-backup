@@ -2,7 +2,8 @@ import * as path from 'path';
 import * as fs from 'fs';
 import {fileURLToPath} from 'url';
 import {
-    UnavailableError, createClient, createLinkSource, listAlbums, listCollections, listPhotos, listRawTags
+    UnavailableError, createClient, createLinkSource, listAlbums, listCollections, listPhotos, listRawTags,
+    listVideoCopies
 } from './lib/flickr.js';
 import {download} from './lib/download.js';
 import {planLayout} from './lib/layout.js';
@@ -29,11 +30,11 @@ const DOWNLOADS_PER_MINUTE = Number(process.env.DOWNLOADS_PER_MINUTE) || 18;
 // A long run saves metadata periodically, so a photo library can pick up new files mid-run.
 const SAVE_EVERY = 10 * 60_000;
 
-async function backupPhoto(photo, folder, {originalUrl, throttle}) {
+async function fetchFile(photo, folder, getUrl, {throttle}) {
     for (let failures = 0; ;) {
         await throttle.acquire();
         try {
-            const file = await download(await originalUrl(photo), {
+            const file = await download(await getUrl(), {
                 dir: path.join(BACKUP_DIR, folder),
                 name: (res) => fileName(photo, chooseExt(photo, res)),
                 mtime: takenDate(photo)
@@ -48,12 +49,34 @@ async function backupPhoto(photo, folder, {originalUrl, throttle}) {
                 }
                 continue; // waiting out the limit is not a failed attempt
             }
-            if (err instanceof UnavailableError || ++failures >= 3) {
+            // A missing file does not appear on a retry.
+            if (err instanceof UnavailableError || err.status === 404 || ++failures >= 3) {
                 throw err;
             }
             log(`retry ${failures}/2 in ${failures * 2}s: download ${photo.id} — ${err.message}`);
             await sleep(failures * 2000);
         }
+    }
+}
+
+// Returns the file and, when the original is lost on Flickr, the label of the copy saved instead.
+async function backupPhoto(photo, folder, context) {
+    try {
+        return {file: await fetchFile(photo, folder, () => context.originalUrl(photo), context)};
+    } catch (err) {
+        if (!(err.status === 404 && photo.media === 'video')) {
+            throw err;
+        }
+        for (const copy of await listVideoCopies(context.call, photo)) {
+            try {
+                return {file: await fetchFile(photo, folder, async () => copy.source, context), savedSize: copy.label};
+            } catch (copyErr) {
+                if (copyErr.status !== 404) {
+                    throw copyErr;
+                }
+            }
+        }
+        throw new UnavailableError('the original and every copy of the video are missing on Flickr');
     }
 }
 
@@ -83,7 +106,7 @@ async function readJsonList(file) {
     }
 }
 
-async function saveMetadata({photos, albums, albumDirs, collections, rawTags, onDisk, now}) {
+async function saveMetadata({photos, albums, albumDirs, collections, rawTags, onDisk, savedSizes, now}) {
     const albumsOf = new Map();
     for (const album of albums) {
         for (const id of album.photos) {
@@ -91,13 +114,19 @@ async function saveMetadata({photos, albums, albumDirs, collections, rawTags, on
         }
     }
     const photosFile = path.join(META_DIR, 'photos.jsonl');
-    const current = photos.map((photo) => ({
-        ...photo,
-        tagsRaw: photo.tags ? photo.tags.split(' ').map((tag) => rawTags.get(tag) || tag) : [],
-        albums: albumsOf.get(photo.id) || [],
-        file: onDisk.get(photo.id) || null
-    }));
-    await writeJsonl(photosFile, mergeRecords(await readJsonl(photosFile), current, now));
+    const previous = await readJsonl(photosFile);
+    const current = photos.map((photo) => {
+        // Remembered across runs: the file is not downloaded again, so this is the only trace.
+        const savedSize = savedSizes.get(photo.id) || previous.get(photo.id)?.savedSize;
+        return {
+            ...photo,
+            tagsRaw: photo.tags ? photo.tags.split(' ').map((tag) => rawTags.get(tag) || tag) : [],
+            albums: albumsOf.get(photo.id) || [],
+            file: onDisk.get(photo.id) || null,
+            ...(savedSize && {savedSize})
+        };
+    });
+    await writeJsonl(photosFile, mergeRecords(previous, current, now));
 
     const albumsFile = path.join(META_DIR, 'albums.json');
     const previous = new Map((await readJsonList(albumsFile)).map((album) => [album.id, album]));
@@ -143,13 +172,15 @@ async function run(call) {
         }
     }
     // Saved now as well, so an interrupted download still leaves current metadata.
-    const metadata = {photos, albums, albumDirs, collections, rawTags, onDisk};
+    const savedSizes = new Map();
+    const metadata = {photos, albums, albumDirs, collections, rawTags, onDisk, savedSizes};
     await saveMetadata({...metadata, now: startedAt});
 
     const batch = todo.slice(0, LIMIT);
     const failed = [];
     const unavailable = [];
     const context = {
+        call,
         originalUrl: createLinkSource(call, photos),
         throttle: new Throttle({perMinute: DOWNLOADS_PER_MINUTE})
     };
@@ -161,8 +192,13 @@ async function run(call) {
             return; // stays missing, the next run continues
         }
         try {
-            onDisk.set(photo.id, await backupPhoto(photo, folderOf(photo), context));
-            log(`[${++done}/${batch.length}] ${onDisk.get(photo.id)}`);
+            const {file, savedSize} = await backupPhoto(photo, folderOf(photo), context);
+            onDisk.set(photo.id, file);
+            if (savedSize) {
+                savedSizes.set(photo.id, savedSize);
+                log(`ORIGINAL LOST ON FLICKR ${photo.id}, saved the ${savedSize} copy`);
+            }
+            log(`[${++done}/${batch.length}] ${file}`);
         } catch (err) {
             const broken = err instanceof UnavailableError;
             (broken ? unavailable : failed).push(photo.id);
@@ -184,7 +220,8 @@ async function run(call) {
     const missing = photos.filter((photo) => !onDisk.has(photo.id) && !unavailable.includes(photo.id)).length;
     const summary = {
         startedAt, finishedAt, user: user.username._content, flickrCount, listed: photos.length,
-        albums: albums.length, moved, downloaded: done, failed, unavailable, missing
+        albums: albums.length, moved, downloaded: done, failed, unavailable, lowQuality: [...savedSizes.keys()],
+        missing
     };
     await writeJson(path.join(META_DIR, 'last-run.json'), summary);
     log(JSON.stringify(summary));

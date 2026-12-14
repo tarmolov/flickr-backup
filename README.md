@@ -51,6 +51,9 @@ backup/
   calls (a video costs one), far below Flickr's 3600 calls per hour. Signed download links
   expire in about an hour, so a long run re-lists the photostream every 45 minutes.
 * A lock file prevents two runs on the same folder.
+* Some old videos lost their original on Flickr ("Video Original" answers 404). Then the
+  best transcoded copy left (e.g. 360p) is saved instead and marked `savedSize` in the
+  metadata and `lowQuality` in the run summary.
 * Exit code 1 if any photo failed or is still missing on disk. Files Flickr itself does
   not have (videos whose processing failed) are listed as `unavailable` and don't fail
   the run. The profile photo counter sometimes includes photos no API method returns;

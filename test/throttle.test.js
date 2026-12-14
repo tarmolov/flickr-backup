@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {Throttle} from '../lib/throttle.js';
-import {createLinkSource} from '../lib/flickr.js';
+import {createLinkSource, videoCopies} from '../lib/flickr.js';
 
 function fakeClock() {
     const clock = {time: 0, waits: []};
@@ -68,4 +68,16 @@ test('link source re-lists once when links get old', async () => {
     clock.time = 1001;
     assert.deepEqual(await Promise.all([originalUrl({id: '1'}), originalUrl({id: '2'})]), ['fresh-1', 'fresh-2']);
     assert.equal(relists, 1);
+});
+
+test('video copies: best first, without the original, Flash player and dimensionless labels', () => {
+    const sizes = [
+        {label: 'Video Player', media: 'video', width: 640, height: 1143},
+        {label: 'Video Original', media: 'video', width: 1080, height: 1920},
+        {label: '700', media: 'video', width: null, height: null},
+        {label: '288p', media: 'video', width: 512, height: 910},
+        {label: '360p', media: 'video', width: 640, height: 1138},
+        {label: 'Original', media: 'photo', width: 1080, height: 1920}
+    ];
+    assert.deepEqual(videoCopies(sizes).map((size) => size.label), ['360p', '288p']);
 });
