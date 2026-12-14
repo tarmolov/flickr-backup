@@ -129,9 +129,9 @@ async function saveMetadata({photos, albums, albumDirs, collections, rawTags, on
     await writeJsonl(photosFile, mergeRecords(previous, current, now));
 
     const albumsFile = path.join(META_DIR, 'albums.json');
-    const previous = new Map((await readJsonList(albumsFile)).map((album) => [album.id, album]));
+    const previousAlbums = new Map((await readJsonList(albumsFile)).map((album) => [album.id, album]));
     const withFolders = albums.map((album) => ({...album, folder: albumDirs.get(album.id)}));
-    await writeJson(albumsFile, mergeRecords(previous, withFolders, now));
+    await writeJson(albumsFile, mergeRecords(previousAlbums, withFolders, now));
     await writeJson(path.join(META_DIR, 'collections.json'), collections);
 }
 

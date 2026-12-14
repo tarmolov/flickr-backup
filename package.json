@@ -8,6 +8,6 @@
     },
     "scripts": {
         "start": "node index.js",
-        "test": "node --test"
+        "test": "node --check index.js && node --test"
     }
 }
