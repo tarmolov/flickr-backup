@@ -23,8 +23,11 @@ const NO_ALBUM_DIR = process.env.NO_ALBUM_DIR || 'No album';
 const DRY_RUN = Boolean(process.env.DRY_RUN);
 const LIMIT = Number(process.env.LIMIT) || Infinity;
 const CONCURRENCY = Number(process.env.CONCURRENCY) || 4;
-// Flickr's CDN answered 429 after ~1000 files in 3 minutes, so downloads are paced.
-const DOWNLOADS_PER_MINUTE = Number(process.env.DOWNLOADS_PER_MINUTE) || 60;
+// Flickr's CDN lets one IP download about 1000–1150 originals an hour and answers 429
+// above that (a burst got a 30-minute block), so downloads are paced just under it.
+const DOWNLOADS_PER_MINUTE = Number(process.env.DOWNLOADS_PER_MINUTE) || 18;
+// A long run saves metadata periodically, so a photo library can pick up new files mid-run.
+const SAVE_EVERY = 10 * 60_000;
 
 async function backupPhoto(photo, folder, {originalUrl, throttle}) {
     for (let failures = 0; ;) {
@@ -151,6 +154,8 @@ async function run(call) {
         throttle: new Throttle({perMinute: DOWNLOADS_PER_MINUTE})
     };
     let done = 0;
+    let lastSave = Date.now();
+    let saving = null;
     await mapPool(batch, CONCURRENCY, async (photo) => {
         if (context.throttle.gaveUp) {
             return; // stays missing, the next run continues
@@ -163,7 +168,16 @@ async function run(call) {
             (broken ? unavailable : failed).push(photo.id);
             log(`${broken ? 'UNAVAILABLE ON FLICKR' : 'FAILED'} ${photo.id} "${photo.title}": ${err.message}`);
         }
+        if (!saving && Date.now() - lastSave > SAVE_EVERY) {
+            lastSave = Date.now();
+            saving = saveMetadata({...metadata, now: startedAt})
+                .catch((err) => log(`metadata not saved: ${err.message}`))
+                .finally(() => {
+                    saving = null;
+                });
+        }
     });
+    await saving;
 
     const finishedAt = new Date().toISOString();
     await saveMetadata({...metadata, now: finishedAt});
