@@ -241,6 +241,8 @@ async function main() {
     }
     await fs.promises.mkdir(META_DIR, {recursive: true});
     const releaseLock = await acquireLock(path.join(META_DIR, '.lock'));
+    // A stopped run must not leave its lock behind.
+    process.once('SIGTERM', () => releaseLock().finally(() => process.exit(143)));
     try {
         return await run(call);
     } finally {

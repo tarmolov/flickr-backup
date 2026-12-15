@@ -59,14 +59,18 @@ test('jsonl round trip', async () => {
     assert.deepEqual(await readJsonl(file), new Map([['1', {id: '1', title: 'a\nb'}], ['2', {id: '2'}]]));
 });
 
-test('acquireLock refuses a live owner and takes over a dead one', async () => {
+test('acquireLock refuses a live owner and takes over a dead or foreign one', async () => {
     const file = path.join(await tmpDir(), '.lock');
-    await fs.promises.writeFile(file, String(process.ppid));
+    await fs.promises.writeFile(file, `${os.hostname()} ${process.ppid}`);
     await assert.rejects(acquireLock(file), /another backup is running/);
 
-    await fs.promises.writeFile(file, '999999');
+    // a live pid of another host is a stale lock left by a recreated container
+    await fs.promises.writeFile(file, `old-container ${process.ppid}`);
+    await (await acquireLock(file))();
+
+    await fs.promises.writeFile(file, `${os.hostname()} 999999`);
     const release = await acquireLock(file);
-    assert.equal(await fs.promises.readFile(file, 'utf8'), String(process.pid));
+    assert.equal(await fs.promises.readFile(file, 'utf8'), `${os.hostname()} ${process.pid}`);
     await release();
     assert.equal(fs.existsSync(file), false);
 });
